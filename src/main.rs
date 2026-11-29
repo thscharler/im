@@ -21,7 +21,7 @@ use rat_widget::msgdialog::MsgDialogState;
 use rat_widget::text::clipboard::cli::setup_cli_clipboard;
 use rat_widget::text::{HasScreenCursor, TextStyle};
 use rat_widget::textarea::{TextArea, TextAreaState};
-use rat_widget::toolbar::{Toolbar, ToolbarKeys, ToolbarOutcome, ToolbarState};
+use rat_widget::toolbar::{Toolbar, ToolbarOutcome, ToolbarState};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
@@ -185,21 +185,21 @@ pub fn render(
 
     let (tool, tool_popup) = Toolbar::new()
         .styles(ctx.theme.style(WidgetStyle::TOOLBAR))
-        .button("", " \u{2B05} ", false)
-        .button("", " \u{27A1} ", false)
-        .button("", " TT ", false)
+        .button("", " \u{2B05} ")
+        .button("", " \u{27A1} ")
+        .button("", " TT ")
         .text(" ")
-        .button("", " -- ", false)
-        .button("", " \u{25B6} ", false)
-        .button("", " ++ ", false)
+        .button("", " -- ")
+        .button("", " \u{25B6} ")
+        .button("", " ++ ")
         .text("  ")
-        .button("", " \u{2716} ", false)
-        .button("", " \u{2716}\u{2716} ", false)
+        .button("", " \u{2716} ")
+        .button("", " \u{2716}\u{2716} ")
         .text(" ")
-        .button("", " \u{2921}\u{2922} ", false)
-        .button("", " \u{2194} ", false)
-        .button("", " \u{2194}\u{2195} ", false)
-        .button("", " \u{2195} ", false)
+        .button("", " \u{2921}\u{2922} ")
+        .button("", " \u{2194} ")
+        .button("", " \u{2194}\u{2195} ")
+        .button("", " \u{2195} ")
         .into_widgets(l0[0], &mut state.tools);
     tool.render(l0[0], buf, &mut state.tools);
 
@@ -250,14 +250,7 @@ pub fn event(
             });
         }
 
-        let r = state.tools.handle(
-            event,
-            ToolbarKeys {
-                focus: &*ctx.focus(),
-                keys: [],
-            },
-        );
-        match r {
+        match state.tools.handle(event, Regular) {
             ToolbarOutcome::Pressed(0) => event_flow!({ state.images.prev_img()? }),
             ToolbarOutcome::Pressed(1) => event_flow!({ state.images.next_img()? }),
             ToolbarOutcome::Pressed(2) => event_flow!({ flip_text(state, ctx)? }),
