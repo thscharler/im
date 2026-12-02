@@ -530,11 +530,15 @@ mod image {
     use image::RgbaImage;
     use rat_salsa_wgpu::timer::{TimerDef, TimerHandle};
     use rat_salsa_wgpu::{Control, SalsaContext};
+    use rat_theme4::StyleName;
     use rat_wgpu::image::{ImageArg, ImageFit, ImageHandle};
+    use rat_widget::event::util::item_at;
     use rat_widget::event::{ct_event, event_flow};
     use rat_widget::focus::{FocusBuilder, FocusFlag, HasFocus};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
+    use ratatui::style::Style;
+    use std::cmp::min;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
@@ -550,6 +554,9 @@ mod image {
         timer: Option<TimerHandle>,
         timer_duration: Duration,
 
+        tile: bool,
+        tiles: Vec<Rect>,
+
         focus: FocusFlag,
     }
 
@@ -564,6 +571,8 @@ mod image {
                 fit: Default::default(),
                 timer: Default::default(),
                 timer_duration: Default::default(),
+                tile: Default::default(),
+                tiles: Default::default(),
                 focus: FocusFlag::new().with_name(name),
             }
         }
@@ -590,7 +599,7 @@ mod image {
 
     pub fn render(
         area: Rect,
-        _buf: &mut Buffer,
+        buf: &mut Buffer,
         state: &mut Images,
         ctx: &mut GlobalState,
     ) -> Result<(), Error> {
@@ -601,15 +610,74 @@ mod image {
         let img_buf = ctx.image_buffer();
         let mut img_buf = img_buf.lock().expect("lock");
 
-        let img_handle = &state.images[idx];
-        let img_fit = state.fit[idx];
+        if state.tile {
+            state.tiles.clear();
 
-        let px_area = img_buf.rect_px(area);
-        img_buf.render_px(
-            img_handle,
-            px_area,
-            ImageArg::new().fit(img_fit).clip(px_area),
-        );
+            let px_area = img_buf.rect_px(area);
+
+            // find the tiling that produces the
+            // largest square.
+            let len = state.images.len();
+            let mut a = len;
+            let mut b = len;
+            let mut width = px_area.2 / a as u32;
+            let mut height = px_area.3 / b as u32;
+            let mut m = min(width, height);
+            for bb in 1..=len {
+                for aa in 1..=len {
+                    if aa * bb >= len {
+                        let new_width = px_area.2 / aa as u32;
+                        let new_height = px_area.3 / bb as u32;
+                        let mm = min(new_width, new_height);
+                        if mm > m {
+                            a = aa;
+                            b = bb;
+                            width = new_width;
+                            height = new_height;
+                            m = mm;
+                        }
+                    }
+                }
+            }
+
+            for y in 0..b {
+                for x in 0..a {
+                    let idx = y * a + x;
+                    if idx < state.images.len() {
+                        let img_handle = &state.images[idx];
+
+                        let a = (
+                            px_area.0 + x as i32 * width as i32,
+                            px_area.1 + y as i32 * height as i32,
+                            width,
+                            height,
+                        );
+
+                        img_buf.render_px(
+                            img_handle,
+                            a,
+                            ImageArg::new().fit(ImageFit::FitCenter).clip(a),
+                        );
+
+                        let aa = img_buf.px_rect(a);
+                        state.tiles.push(aa);
+                        if Some(idx) == state.idx {
+                            buf.set_style(aa, ctx.theme.style_style(Style::FOCUS));
+                        }
+                    }
+                }
+            }
+        } else {
+            let img_handle = &state.images[idx];
+            let img_fit = state.fit[idx];
+
+            let px_area = img_buf.rect_px(area);
+            img_buf.render_px(
+                img_handle,
+                px_area,
+                ImageArg::new().fit(img_fit).clip(px_area),
+            );
+        }
 
         Ok(())
     }
@@ -636,13 +704,14 @@ mod image {
                 ct_event!(key press '9') => event_flow!(state.set_image_fit(VerticalEnd)?),
 
                 ct_event!(keycode press Delete) => event_flow!(state.del_img()?),
+                ct_event!(keycode press CONTROL-Delete) => event_flow!(state.clear_img(ctx)?),
 
                 ct_event!(keycode press Up)
-                | ct_event!(keycode press Left)
+                | ct_event!(keycode press Right)
                 | ct_event!(key press '+') => event_flow!(state.next_img()?),
 
                 ct_event!(keycode press Down)
-                | ct_event!(keycode press Right)
+                | ct_event!(keycode press Left)
                 | ct_event!(key press '-') => event_flow!(state.prev_img()?),
 
                 ct_event!(scroll down) => event_flow!(state.next_img()?),
@@ -664,6 +733,17 @@ mod image {
                 }
                 ct_event!(keycode press F(6)) | ct_event!(key press ALT-'+') => {
                     event_flow!(state.incr_duration(ctx)?)
+                }
+                ct_event!(keycode press F(9)) => {
+                    event_flow!({ state.flip_tile() });
+                }
+                ct_event!(mouse down Left for x,y) => {
+                    event_flow!(if let Some(idx) = item_at(&state.tiles, *x, *y) {
+                        state.idx = Some(idx);
+                        Control::Changed
+                    } else {
+                        Control::Continue
+                    })
                 }
 
                 // todo: free drag
@@ -694,6 +774,11 @@ mod image {
             } else {
                 ""
             }
+        }
+
+        pub fn flip_tile(&mut self) -> Control<ImEvent> {
+            self.tile = !self.tile;
+            Control::Changed
         }
 
         pub fn set_text(&mut self, txt: String) {
