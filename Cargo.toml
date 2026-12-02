@@ -1,6 +1,6 @@
 [package]
 name = "im"
-version = "0.1.0"
+version = "1.0.3"
 authors = ["thscharler <thscharler@gmail.com>"]
 keywords = ["images"]
 edition = "2024"
