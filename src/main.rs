@@ -3,15 +3,17 @@
 use crate::image::Images;
 use ::image::imageops::{FilterType, resize};
 use ::image::{ImageReader, RgbaImage};
-use anyhow::Error;
+use anyhow::{Error, anyhow};
 use crossterm::event::Event;
+use dirs::config_dir;
+use ini::Ini;
 use log::error;
 use rat_salsa_wgpu::event::{CompositeWindowEvent, WindowEventState, winit_to_crossterm_event};
 use rat_salsa_wgpu::poll::{PollTasks, PollTimers};
 use rat_salsa_wgpu::timer::TimeOut;
-use rat_salsa_wgpu::{Control, RunConfig, SalsaAppContext, SalsaContext, run_tui};
+use rat_salsa_wgpu::{Control, RunConfig, SalsaAppContext, SalsaContext, WindowBounds, run_tui};
 use rat_theme4::theme::SalsaTheme;
-use rat_theme4::{StyleName, WidgetStyle, create_salsa_theme};
+use rat_theme4::{StyleName, WidgetStyle, create_salsa_theme, salsa_themes};
 use rat_wgpu::image::ImageFit;
 use rat_wgpu::postprocessor::crt::{CrtPostProcessorBuilder, CrtSettings};
 use rat_wgpu::postprocessor::default::{DefaultPostProcessor, DefaultPostProcessorBuilder};
@@ -30,7 +32,7 @@ use ratatui::widgets::StatefulWidget;
 use std::any::Any;
 use std::cell::Cell;
 use std::fs;
-use std::fs::read_to_string;
+use std::fs::{create_dir_all, read_to_string};
 use std::path::{Path, PathBuf};
 use winit::event::WindowEvent;
 
@@ -38,15 +40,23 @@ fn main() -> Result<(), Error> {
     setup_logging()?;
     setup_cli_clipboard();
 
-    let run_config = RunConfig::new()?
+    let cfg = Cfg::load()?;
+    let theme = create_salsa_theme(&cfg.theme);
+    let mut global = GlobalState {
+        ctx: Default::default(),
+        cfg,
+        theme,
+    };
+    let mut state = Scenery::default();
+
+    let mut run_config = RunConfig::new()?
         .poll(PollTimers::new())
         .poll(PollTasks::new(2))
         .backends("vulkan")
         .window_title("im");
-
-    let theme = create_salsa_theme("EverForest Light");
-    let mut global = GlobalState::new(theme);
-    let mut state = Scenery::default();
+    if let Some(window) = global.cfg.window {
+        run_config = run_config.window_bounds(window);
+    }
 
     run_tui(
         init,
@@ -58,11 +68,92 @@ fn main() -> Result<(), Error> {
         run_config,
     )?;
 
+    global.cfg.store()?;
+
     Ok(())
+}
+
+pub struct Cfg {
+    pub theme: String,
+    pub font: String,
+    pub font_size: u32,
+    pub window: Option<WindowBounds>,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Self {
+            theme: "Imperial".to_string(),
+            font: "".to_string(),
+            font_size: 20,
+            window: None,
+        }
+    }
+}
+
+impl Cfg {
+    pub fn load() -> Result<Cfg, Error> {
+        if let Some(config) = config_dir() {
+            let config = config.join("im").join("im.ini");
+            if config.exists() {
+                let ini = Ini::load_from_file(config)?;
+                let sec = ini.general_section();
+
+                let theme = sec.get("theme").unwrap_or("Imperial");
+
+                let font = sec.get("font").unwrap_or("").trim().to_string();
+                let font_size = sec.get("font-size").unwrap_or("20").parse().unwrap_or(20);
+                let window = sec
+                    .get("window")
+                    .unwrap_or("")
+                    .parse::<WindowBounds>()
+                    .map(|v| Some(v))
+                    .ok()
+                    .flatten();
+
+                Ok(Cfg {
+                    theme: theme.into(),
+                    font,
+                    font_size,
+                    window,
+                })
+            } else {
+                Ok(Cfg::default())
+            }
+        } else {
+            Ok(Cfg::default())
+        }
+    }
+
+    pub fn store(&self) -> Result<(), Error> {
+        if let Some(config_root) = config_dir() {
+            let config_dir = config_root.join("im");
+            if !config_dir.exists() {
+                create_dir_all(&config_dir)?;
+            }
+
+            let config = config_dir.join("im.ini");
+            let mut ini = Ini::new();
+            let mut sec = ini.with_general_section();
+            sec.set("theme", self.theme.clone());
+            sec.set("font", self.font.clone());
+            sec.set("font-size", self.font_size.to_string());
+            if let Some(window) = self.window {
+                sec.set("window", window.to_string());
+            }
+
+            ini.write_to_file(config)?;
+
+            Ok(())
+        } else {
+            Err(anyhow!("Can't save cfg."))
+        }
+    }
 }
 
 pub struct GlobalState {
     pub ctx: SalsaAppContext<ImEvent, Error>,
+    pub cfg: Cfg,
     pub theme: SalsaTheme,
 }
 
@@ -74,15 +165,6 @@ impl SalsaContext<ImEvent, Error> for GlobalState {
     #[inline]
     fn salsa_ctx(&self) -> &SalsaAppContext<ImEvent, Error> {
         &self.ctx
-    }
-}
-
-impl GlobalState {
-    pub fn new(theme: SalsaTheme) -> Self {
-        Self {
-            ctx: Default::default(),
-            theme,
-        }
     }
 }
 
@@ -226,11 +308,16 @@ pub fn event(
 ) -> Result<Control<ImEvent>, Error> {
     if let ImEvent::Event(event) = event {
         match event {
-            ct_event!(resized) => event_flow!(Control::Changed),
+            ct_event!(resized) => {
+                ctx.cfg.window = Some(ctx.window_bounds());
+                event_flow!(Control::Changed)
+            }
             ct_event!(key press CONTROL-'q') => event_flow!(Control::Quit),
             ct_event!(keycode press F(1)) => event_flow!(flip_text(state, ctx)?),
             ct_event!(keycode press F(2)) => event_flow!(flip_crt(state, ctx)?),
             ct_event!(keycode press F(3)) => event_flow!(flip_scale(state, ctx)?),
+            ct_event!(keycode press F(8)) => event_flow!(next_theme(ctx)?),
+            ct_event!(keycode press SHIFT-F(8)) => event_flow!(prev_theme(ctx)?),
             _ => {}
         }
 
@@ -398,6 +485,41 @@ fn flip_text(state: &mut Scenery, ctx: &mut GlobalState) -> Result<Control<ImEve
     } else {
         ctx.focus().focus(&state.images);
     }
+    Ok(Control::Changed)
+}
+
+fn next_theme(ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+    let name = ctx.theme.name();
+    let themes = salsa_themes();
+    let mut idx = themes.iter().position(|v| *v == name).unwrap_or_default();
+    if idx + 1 >= themes.len() {
+        idx = 0;
+    } else {
+        idx += 1;
+    }
+    if idx >= themes.len() {
+        return Err(anyhow!("no themes?"));
+    }
+    ctx.cfg.theme = themes[idx].to_string();
+    ctx.theme = create_salsa_theme(themes[idx]);
+    Ok(Control::Changed)
+}
+
+fn prev_theme(ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+    let name = ctx.theme.name();
+
+    let themes = salsa_themes();
+    let mut idx = themes.iter().position(|v| *v == name).unwrap_or_default();
+    if idx == 0 {
+        idx = themes.len().saturating_sub(1);
+    } else {
+        idx = idx - 1;
+    }
+    if idx >= themes.len() {
+        return Err(anyhow!("no themes?"));
+    }
+    ctx.cfg.theme = themes[idx].to_string();
+    ctx.theme = create_salsa_theme(themes[idx]);
     Ok(Control::Changed)
 }
 
