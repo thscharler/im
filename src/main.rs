@@ -736,7 +736,7 @@ mod image {
                 ct_event!(keycode press F(6)) | ct_event!(key press ALT-'+') => {
                     event_flow!(state.incr_duration(ctx)?)
                 }
-                ct_event!(keycode press F(9)) => {
+                ct_event!(keycode press F(9)) | ct_event!(key press '/') => {
                     event_flow!({ state.flip_tile() });
                 }
                 ct_event!(mouse down Left for x,y) => {
