@@ -668,6 +668,8 @@ mod image {
                 }
             }
         } else {
+            state.tiles.clear();
+
             let img_handle = &state.images[idx];
             let img_fit = state.fit[idx];
 
