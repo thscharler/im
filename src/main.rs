@@ -28,7 +28,7 @@ use rat_widget::toolbar::{Toolbar, ToolbarOutcome, ToolbarState};
 use ratatui::backend::Backend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::widgets::StatefulWidget;
 use std::any::Any;
 use std::cell::Cell;
@@ -36,6 +36,7 @@ use std::fs;
 use std::fs::{create_dir_all, read_to_string};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::str::FromStr;
 use winit::event::WindowEvent;
 use winit::window;
 
@@ -167,7 +168,8 @@ pub enum ImEvent {
     Noop,
     Event(Event),
     Winit(CompositeWindowEvent),
-    AddImage(Cell<(String, PathBuf, RgbaImage)>),
+    AddImage(Cell<(String, Color, PathBuf, RgbaImage)>),
+    TextColor,
     TimeOut(TimeOut),
 }
 
@@ -352,7 +354,8 @@ pub fn event(
                     let txt = state.text_overlay.value();
                     state.images.set_text(txt.clone());
                     if !txt.is_empty() {
-                        if let Some(txt_file) = state.images.text_file() {
+                        if let Some(image_path) = state.images.image_file() {
+                            let txt_file = to_txt_path(image_path)?;
                             _ = fs::write(txt_file, txt);
                         }
                     }
@@ -423,6 +426,14 @@ pub fn event(
         }
     }
 
+    if let ImEvent::TextColor = event {
+        if let Some(image_path) = state.images.image_file() {
+            let color_file = to_color_path(image_path)?;
+            let color_txt = state.images.text_color().to_string();
+            fs::write(color_file, color_txt)?;
+        }
+    }
+
     if let ImEvent::Winit(winit) = event {
         match &winit.event {
             WindowEvent::DroppedFile(f) => {
@@ -445,13 +456,44 @@ pub fn event(
     Ok(Control::Continue)
 }
 
-fn load_image(im: &Path, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+fn to_txt_path(im: &Path) -> Result<PathBuf, Error> {
     let im = im.to_path_buf();
     let im_name = im
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    let txt_path = im
+        .parent()
+        .map(|v| v.to_path_buf())
+        .unwrap_or_default()
+        .join("tx");
+
+    create_dir_all(&txt_path)?;
+
+    Ok(txt_path.join(&im_name).with_extension("txt"))
+}
+
+fn to_color_path(im: &Path) -> Result<PathBuf, Error> {
+    let im = im.to_path_buf();
+    let im_name = im
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let txt_path = im
+        .parent()
+        .map(|v| v.to_path_buf())
+        .unwrap_or_default()
+        .join("tx");
+
+    create_dir_all(&txt_path)?;
+
+    Ok(txt_path.join(&im_name).with_extension("color"))
+}
+
+fn load_image(im: &Path, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+    let im = im.to_path_buf();
 
     ctx.spawn(move || {
         let txt_path = im
@@ -460,11 +502,14 @@ fn load_image(im: &Path, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Erro
             .unwrap_or_default()
             .join("tx");
         create_dir_all(&txt_path)?;
-        let txt_file = txt_path.join(im_name).with_extension(".txt");
+        let txt_file = to_txt_path(&im)?;
+        let color_file = to_color_path(&im)?;
 
         let txt_str = read_to_string(&txt_file).unwrap_or_default();
+        let txt_color_str = read_to_string(&color_file).unwrap_or_default();
+        let txt_color = Color::from_str(&txt_color_str).unwrap_or_default();
 
-        let image = ImageReader::open(im)?;
+        let image = ImageReader::open(&im)?;
         let mut image = image.decode()?.to_rgba8();
         if image.width() * image.height() > 1_000_000 {
             let (w, h) = if image.width() > image.height() {
@@ -477,7 +522,7 @@ fn load_image(im: &Path, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Erro
         }
 
         Ok(Control::Event(ImEvent::AddImage(Cell::new((
-            txt_str, txt_path, image,
+            txt_str, txt_color, im, image,
         )))))
     })?;
 
@@ -621,7 +666,7 @@ mod image {
 
         pub idx: Option<usize>,
         pub images: Vec<ImageHandle>,
-        pub text_file: Vec<PathBuf>,
+        pub image_files: Vec<PathBuf>,
         pub text: Vec<String>,
         pub text_color: Vec<Color>,
         pub fit: Vec<ImageFit>,
@@ -642,7 +687,7 @@ mod image {
                 area: Default::default(),
                 idx: Default::default(),
                 images: Default::default(),
-                text_file: Default::default(),
+                image_files: Default::default(),
                 text: Default::default(),
                 text_color: Default::default(),
                 fit: Default::default(),
@@ -808,10 +853,16 @@ mod image {
                 }
 
                 ct_event!(key press '#') => {
-                    event_flow!({ state.rotate_color()? });
+                    event_flow!({
+                        ctx.queue_event(ImEvent::TextColor);
+                        state.rotate_color()?
+                    });
                 }
                 ct_event!(key press ALT-'#') => {
-                    event_flow!({ state.rotate_color_rev()? });
+                    event_flow!({
+                        ctx.queue_event(ImEvent::TextColor);
+                        state.rotate_color_rev()?
+                    });
                 }
 
                 ct_event!(keycode press F(3)) | ct_event!(key press '/') => {
@@ -863,8 +914,8 @@ mod image {
 
         if let ImEvent::AddImage(im) = event {
             event_flow!({
-                let (txt, txt_path, im) = im.take();
-                state.add_img(txt, txt_path, im, ctx)?
+                let (txt, txt_color, txt_path, im) = im.take();
+                state.add_img(txt, txt_color, txt_path, im, ctx)?
             })
         }
 
@@ -973,9 +1024,9 @@ mod image {
             }
         }
 
-        pub fn text_file(&self) -> Option<&Path> {
+        pub fn image_file(&self) -> Option<&Path> {
             if let Some(idx) = self.idx {
-                Some(&self.text_file[idx])
+                Some(&self.image_files[idx])
             } else {
                 None
             }
@@ -984,6 +1035,7 @@ mod image {
         pub fn add_img(
             &mut self,
             txt: String,
+            txt_color: Color,
             txt_path: PathBuf,
             im: RgbaImage,
             ctx: &mut GlobalState,
@@ -1000,28 +1052,36 @@ mod image {
                 None => {
                     self.images.push(h_img);
                     self.text.push(txt.clone());
-                    self.text_color.push(Color::Black);
-                    self.text_file.push(txt_path.clone());
+                    self.text_color.push(txt_color);
+                    self.image_files.push(txt_path.clone());
                     self.fit.push(ImageFit::FitCenter);
                     self.idx = Some(0);
                 }
                 Some(idx) if idx + 1 < self.images.len() => {
-                    let color = self.text_color[idx];
+                    let txt_color = if txt_color == Color::Reset {
+                        self.text_color[idx]
+                    } else {
+                        txt_color
+                    };
                     let fit = self.fit[idx];
                     self.images.insert(idx + 1, h_img);
                     self.text.insert(idx + 1, txt.clone());
-                    self.text_color.insert(idx + 1, color);
-                    self.text_file.insert(idx + 1, txt_path.clone());
+                    self.text_color.insert(idx + 1, txt_color);
+                    self.image_files.insert(idx + 1, txt_path.clone());
                     self.fit.insert(idx + 1, fit);
                     self.idx = Some(idx + 1);
                 }
                 Some(idx) => {
-                    let color = self.text_color[idx];
+                    let txt_color = if txt_color == Color::Reset {
+                        self.text_color[idx]
+                    } else {
+                        txt_color
+                    };
                     let fit = self.fit[idx];
                     self.images.push(h_img);
                     self.text.push(txt.clone());
-                    self.text_color.push(color);
-                    self.text_file.push(txt_path.clone());
+                    self.text_color.push(txt_color);
+                    self.image_files.push(txt_path.clone());
                     self.fit.push(fit);
                     self.idx = Some(self.images.len() - 1);
                 }
@@ -1034,7 +1094,7 @@ mod image {
             self.images.clear();
             self.text.clear();
             self.text_color.clear();
-            self.text_file.clear();
+            self.image_files.clear();
             self.fit.clear();
             self.idx = None;
             if let Some(timer) = self.timer.take() {
@@ -1048,7 +1108,7 @@ mod image {
                 self.fit.remove(idx);
                 self.text.remove(idx);
                 self.text_color.remove(idx);
-                self.text_file.remove(idx);
+                self.image_files.remove(idx);
                 self.images.remove(idx);
                 if self.images.is_empty() {
                     self.idx = None;
