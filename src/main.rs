@@ -14,6 +14,7 @@ use rat_salsa_wgpu::timer::TimeOut;
 use rat_salsa_wgpu::{Control, RunConfig, SalsaAppContext, SalsaContext, WindowBounds, run_tui};
 use rat_theme4::theme::SalsaTheme;
 use rat_theme4::{StyleName, WidgetStyle, create_salsa_theme, salsa_themes};
+use rat_wgpu::font::installed_mono_fonts;
 use rat_wgpu::image::ImageFit;
 use rat_wgpu::postprocessor::crt::{CrtPostProcessorBuilder, CrtSettings};
 use rat_wgpu::postprocessor::default::{DefaultPostProcessor, DefaultPostProcessorBuilder};
@@ -34,7 +35,9 @@ use std::cell::Cell;
 use std::fs;
 use std::fs::{create_dir_all, read_to_string};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use winit::event::WindowEvent;
+use winit::window;
 
 fn main() -> Result<(), Error> {
     setup_logging()?;
@@ -68,7 +71,7 @@ fn main() -> Result<(), Error> {
         run_config,
     )?;
 
-    global.cfg.store()?;
+    Cfg::store(&global)?;
 
     Ok(())
 }
@@ -103,13 +106,7 @@ impl Cfg {
 
                 let font = sec.get("font").unwrap_or("").trim().to_string();
                 let font_size = sec.get("font-size").unwrap_or("20").parse().unwrap_or(20);
-                let window = sec
-                    .get("window")
-                    .unwrap_or("")
-                    .parse::<WindowBounds>()
-                    .map(|v| Some(v))
-                    .ok()
-                    .flatten();
+                let window = sec.get("window").unwrap_or("").parse::<WindowBounds>().ok();
 
                 Ok(Cfg {
                     theme: theme.into(),
@@ -125,7 +122,7 @@ impl Cfg {
         }
     }
 
-    pub fn store(&self) -> Result<(), Error> {
+    pub fn store(ctx: &GlobalState) -> Result<(), Error> {
         if let Some(config_root) = config_dir() {
             let config_dir = config_root.join("im");
             if !config_dir.exists() {
@@ -135,12 +132,10 @@ impl Cfg {
             let config = config_dir.join("im.ini");
             let mut ini = Ini::new();
             let mut sec = ini.with_general_section();
-            sec.set("theme", self.theme.clone());
-            sec.set("font", self.font.clone());
-            sec.set("font-size", self.font_size.to_string());
-            if let Some(window) = self.window {
-                sec.set("window", window.to_string());
-            }
+            sec.set("theme", ctx.theme.name());
+            sec.set("font", ctx.font_family());
+            sec.set("font-size", ctx.font_size().to_string());
+            sec.set("window", ctx.window_bounds().to_string());
 
             ini.write_to_file(config)?;
 
@@ -207,10 +202,12 @@ impl From<CompositeWindowEvent> for ImEvent {
 
 #[derive(Debug)]
 pub struct Scenery {
+    pub hide_tools: bool,
     pub tools: ToolbarState,
     pub text_overlay: TextAreaState,
     pub images: Images,
     pub error_dlg: MsgDialogState,
+    pub full: bool,
     pub crt: bool,
     pub scale: bool,
 }
@@ -218,10 +215,12 @@ pub struct Scenery {
 impl Default for Scenery {
     fn default() -> Self {
         Self {
-            tools: Default::default(),
+            hide_tools: Default::default(),
+            tools: ToolbarState::default(),
             text_overlay: TextAreaState::named("text"),
             images: Images::named("images"),
             error_dlg: Default::default(),
+            full: Default::default(),
             crt: Default::default(),
             scale: Default::default(),
         }
@@ -258,45 +257,66 @@ pub fn render(
     state: &mut Scenery,
     ctx: &mut GlobalState,
 ) -> Result<(), Error> {
-    let l0 = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
+    let l0 = if state.hide_tools {
+        Rc::new([Rect::default(), area])
+    } else {
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area)
+    };
 
     let style = ctx.theme.style_style(Style::CONTAINER_BASE);
     ctx.set_bg_color(style.bg.unwrap_or_default());
     ctx.set_fg_color(style.fg.unwrap_or_default());
     buf.set_style(area, style);
 
-    let (tool, tool_popup) = Toolbar::new()
-        .styles(ctx.theme.style(WidgetStyle::TOOLBAR))
-        .button("", " \u{2B05} ")
-        .button("", " \u{27A1} ")
-        .button("", " TT ")
-        .text(" ")
-        .button("", " -- ")
-        .button("", " \u{25B6} ")
-        .button("", " ++ ")
-        .text("  ")
-        .button("", " \u{2716} ")
-        .button("", " \u{2716}\u{2716} ")
-        .text(" ")
-        .button("", " \u{2921}\u{2922} ")
-        .button("", " \u{2194} ")
-        .button("", " \u{2194}\u{2195} ")
-        .button("", " \u{2195} ")
-        .into_widgets(l0[0], &mut state.tools);
-    tool.render(l0[0], buf, &mut state.tools);
-
     image::render(l0[1], buf, &mut state.images, ctx)?;
 
-    let mut txt_style: TextStyle = ctx.theme.style(WidgetStyle::TEXTVIEW);
-    txt_style.style.bg = None;
-    let txt_area = l0[1].inner(Margin::new(1, 1));
-    TextArea::new()
-        .styles(txt_style)
-        .render(txt_area, buf, &mut state.text_overlay);
+    if !state.images.tile {
+        let mut txt_style: TextStyle = ctx.theme.style(WidgetStyle::TEXTVIEW);
+        txt_style.style.fg = Some(state.images.text_color());
+        txt_style.style.bg = None;
+        let txt_area = l0[1].inner(Margin::new(1, 1));
+        TextArea::new()
+            .styles(txt_style)
+            .render(txt_area, buf, &mut state.text_overlay);
 
-    tool_popup.render(l0[0], buf, &mut state.tools);
+        ctx.set_screen_cursor(state.text_overlay.screen_cursor());
+    }
 
-    ctx.set_screen_cursor(state.text_overlay.screen_cursor());
+    let tool_popup = if !state.hide_tools {
+        let (tool, tool_popup) = Toolbar::new()
+            .styles(ctx.theme.style(WidgetStyle::TOOLBAR))
+            .text(format!(
+                "{:^7}",
+                format!(
+                    "{}/{}",
+                    state.images.idx.unwrap_or_default() + 1,
+                    state.images.images.len()
+                )
+            ))
+            .button("", " \u{2B05} ")
+            .button("", " \u{27A1} ")
+            .button("", " TT ")
+            .button("", " \u{1F000} ")
+            .gap(" ")
+            .button("", " -- ")
+            .button("", " \u{25B6} ")
+            .button("", " ++ ")
+            .gap("  ")
+            .button("", " \u{2716} ")
+            .button("", " \u{2716}\u{2716} ")
+            .gap(" ")
+            .button("", " \u{25C0} ")
+            .button("", " \u{25B6} ")
+            .into_widgets(l0[0], &mut state.tools);
+        tool.render(l0[0], buf, &mut state.tools);
+        Some(tool_popup)
+    } else {
+        None
+    };
+
+    if let Some(tool_popup) = tool_popup {
+        tool_popup.render(l0[0], buf, &mut state.tools);
+    }
 
     Ok(())
 }
@@ -309,15 +329,20 @@ pub fn event(
     if let ImEvent::Event(event) = event {
         match event {
             ct_event!(resized) => {
-                ctx.cfg.window = Some(ctx.window_bounds());
                 event_flow!(Control::Changed)
             }
             ct_event!(key press CONTROL-'q') => event_flow!(Control::Quit),
             ct_event!(keycode press F(1)) => event_flow!(flip_text(state, ctx)?),
-            ct_event!(keycode press F(2)) => event_flow!(flip_crt(state, ctx)?),
-            ct_event!(keycode press F(3)) => event_flow!(flip_scale(state, ctx)?),
+
             ct_event!(keycode press F(8)) => event_flow!(next_theme(ctx)?),
             ct_event!(keycode press SHIFT-F(8)) => event_flow!(prev_theme(ctx)?),
+            ct_event!(keycode press CONTROL-F(8)) => event_flow!(next_font(ctx)?),
+
+            ct_event!(keycode press F(9)) => event_flow!(flip_scale(state, ctx)?),
+            ct_event!(keycode press F(10)) => event_flow!(flip_crt(state, ctx)?),
+            ct_event!(keycode press F(11)) => event_flow!(flip_fullscreen(state, ctx)?),
+            ct_event!(keycode press F(12)) => event_flow!(flip_tools(state, ctx)?),
+
             _ => {}
         }
 
@@ -341,49 +366,52 @@ pub fn event(
             ToolbarOutcome::Pressed(0) => event_flow!({ state.images.prev_img()? }),
             ToolbarOutcome::Pressed(1) => event_flow!({ state.images.next_img()? }),
             ToolbarOutcome::Pressed(2) => event_flow!({ flip_text(state, ctx)? }),
-            ToolbarOutcome::Pressed(3) => {
+            ToolbarOutcome::Pressed(3) => event_flow!(state.images.flip_tile()?),
+            ToolbarOutcome::Pressed(4) => {
                 event_flow!({ state.images.decr_duration(ctx)? })
             }
-            ToolbarOutcome::Pressed(4) => {
+            ToolbarOutcome::Pressed(5) => {
                 event_flow!({ state.images.play_pause(ctx)? })
             }
-            ToolbarOutcome::Pressed(5) => {
+            ToolbarOutcome::Pressed(6) => {
                 event_flow!({ state.images.incr_duration(ctx)? })
             }
-            ToolbarOutcome::Pressed(6) => event_flow!({ state.images.del_img()? }),
-            ToolbarOutcome::Pressed(7) => {
+            ToolbarOutcome::Pressed(7) => event_flow!({ state.images.del_img()? }),
+            ToolbarOutcome::Pressed(8) => {
                 event_flow!({ state.images.clear_img(ctx)? })
             }
-            ToolbarOutcome::Pressed(8) => {
+            ToolbarOutcome::Pressed(9) => {
                 event_flow!({ state.images.set_image_fit(ImageFit::Fill)? })
             }
-            ToolbarOutcome::Pressed(9) => event_flow!({
-                let f = match state.images.image_fit() {
-                    None => ImageFit::HorizontalStart,
-                    Some(ImageFit::HorizontalStart) => ImageFit::HorizontalCenter,
-                    Some(ImageFit::HorizontalCenter) => ImageFit::HorizontalEnd,
-                    Some(ImageFit::HorizontalEnd) => ImageFit::HorizontalStart,
-                    Some(_) => ImageFit::HorizontalStart,
-                };
-                state.images.set_image_fit(f)?
-            }),
             ToolbarOutcome::Pressed(10) => event_flow!({
                 let f = match state.images.image_fit() {
-                    None => ImageFit::FitStart,
+                    None => ImageFit::Fill,
+                    Some(ImageFit::Fill) => ImageFit::FitStart,
                     Some(ImageFit::FitStart) => ImageFit::FitCenter,
                     Some(ImageFit::FitCenter) => ImageFit::FitEnd,
-                    Some(ImageFit::FitEnd) => ImageFit::FitStart,
-                    Some(_) => ImageFit::FitStart,
+                    Some(ImageFit::FitEnd) => ImageFit::HorizontalStart,
+                    Some(ImageFit::HorizontalStart) => ImageFit::HorizontalCenter,
+                    Some(ImageFit::HorizontalCenter) => ImageFit::HorizontalEnd,
+                    Some(ImageFit::HorizontalEnd) => ImageFit::VerticalStart,
+                    Some(ImageFit::VerticalStart) => ImageFit::VerticalCenter,
+                    Some(ImageFit::VerticalCenter) => ImageFit::VerticalEnd,
+                    Some(ImageFit::VerticalEnd) => ImageFit::Fill,
                 };
                 state.images.set_image_fit(f)?
             }),
             ToolbarOutcome::Pressed(11) => event_flow!({
                 let f = match state.images.image_fit() {
-                    None => ImageFit::VerticalStart,
-                    Some(ImageFit::VerticalStart) => ImageFit::VerticalCenter,
-                    Some(ImageFit::VerticalCenter) => ImageFit::VerticalEnd,
-                    Some(ImageFit::VerticalEnd) => ImageFit::VerticalStart,
-                    Some(_) => ImageFit::VerticalStart,
+                    None => ImageFit::Fill,
+                    Some(ImageFit::Fill) => ImageFit::VerticalEnd,
+                    Some(ImageFit::FitStart) => ImageFit::Fill,
+                    Some(ImageFit::FitCenter) => ImageFit::FitStart,
+                    Some(ImageFit::FitEnd) => ImageFit::FitCenter,
+                    Some(ImageFit::HorizontalStart) => ImageFit::HorizontalStart,
+                    Some(ImageFit::HorizontalCenter) => ImageFit::HorizontalCenter,
+                    Some(ImageFit::HorizontalEnd) => ImageFit::HorizontalEnd,
+                    Some(ImageFit::VerticalStart) => ImageFit::VerticalStart,
+                    Some(ImageFit::VerticalCenter) => ImageFit::VerticalCenter,
+                    Some(ImageFit::VerticalEnd) => ImageFit::VerticalCenter,
                 };
                 state.images.set_image_fit(f)?
             }),
@@ -419,9 +447,22 @@ pub fn event(
 
 fn load_image(im: &Path, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
     let im = im.to_path_buf();
+    let im_name = im
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
     ctx.spawn(move || {
-        let txt_path = im.with_extension(".txt");
-        let txt_str = read_to_string(&txt_path).unwrap_or_default();
+        let txt_path = im
+            .parent()
+            .map(|v| v.to_path_buf())
+            .unwrap_or_default()
+            .join("tx");
+        create_dir_all(&txt_path)?;
+        let txt_file = txt_path.join(im_name).with_extension(".txt");
+
+        let txt_str = read_to_string(&txt_file).unwrap_or_default();
 
         let image = ImageReader::open(im)?;
         let mut image = image.decode()?.to_rgba8();
@@ -463,6 +504,22 @@ fn flip_scale(state: &mut Scenery, ctx: &mut GlobalState) -> Result<Control<ImEv
     Ok(Control::Changed)
 }
 
+fn flip_tools(state: &mut Scenery, _ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+    state.hide_tools = !state.hide_tools;
+    Ok(Control::Changed)
+}
+
+fn flip_fullscreen(state: &mut Scenery, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+    state.full = !state.full;
+    if state.full {
+        ctx.window()
+            .set_fullscreen(Some(window::Fullscreen::Borderless(None)));
+    } else {
+        ctx.window().set_fullscreen(None);
+    }
+    Ok(Control::Changed)
+}
+
 fn flip_crt(state: &mut Scenery, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
     state.crt = !state.crt;
 
@@ -488,6 +545,24 @@ fn flip_text(state: &mut Scenery, ctx: &mut GlobalState) -> Result<Control<ImEve
     Ok(Control::Changed)
 }
 
+fn next_font(ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
+    let font = ctx.font_family();
+    let installed = installed_mono_fonts();
+
+    let idx = installed.iter().position(|v| v == &font);
+    let new_idx = if let Some(idx) = idx {
+        if idx + 1 >= installed.len() {
+            0
+        } else {
+            idx + 1
+        }
+    } else {
+        0
+    };
+    _ = ctx.set_font_family(installed[new_idx].as_str());
+    Ok(Control::Changed)
+}
+
 fn next_theme(ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
     let name = ctx.theme.name();
     let themes = salsa_themes();
@@ -500,7 +575,6 @@ fn next_theme(ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
     if idx >= themes.len() {
         return Err(anyhow!("no themes?"));
     }
-    ctx.cfg.theme = themes[idx].to_string();
     ctx.theme = create_salsa_theme(themes[idx]);
     Ok(Control::Changed)
 }
@@ -513,12 +587,11 @@ fn prev_theme(ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
     if idx == 0 {
         idx = themes.len().saturating_sub(1);
     } else {
-        idx = idx - 1;
+        idx -= 1;
     }
     if idx >= themes.len() {
         return Err(anyhow!("no themes?"));
     }
-    ctx.cfg.theme = themes[idx].to_string();
     ctx.theme = create_salsa_theme(themes[idx]);
     Ok(Control::Changed)
 }
@@ -537,27 +610,30 @@ mod image {
     use rat_widget::focus::{FocusBuilder, FocusFlag, HasFocus};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
-    use ratatui::style::Style;
+    use ratatui::style::{Color, Style};
     use std::cmp::min;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     #[derive(Debug, Default)]
     pub struct Images {
-        area: Rect,
+        pub area: Rect,
 
-        idx: Option<usize>,
-        images: Vec<ImageHandle>,
-        text_file: Vec<PathBuf>,
-        text: Vec<String>,
-        fit: Vec<ImageFit>,
-        timer: Option<TimerHandle>,
-        timer_duration: Duration,
+        pub idx: Option<usize>,
+        pub images: Vec<ImageHandle>,
+        pub text_file: Vec<PathBuf>,
+        pub text: Vec<String>,
+        pub text_color: Vec<Color>,
+        pub fit: Vec<ImageFit>,
+        pub timer: Option<TimerHandle>,
+        pub timer_duration: Duration,
 
-        tile: bool,
-        tiles: Vec<Rect>,
+        pub tile: bool,
+        pub tiles_x: usize,
+        pub tiles_y: usize,
+        pub tiles: Vec<Rect>,
 
-        focus: FocusFlag,
+        pub focus: FocusFlag,
     }
 
     impl Images {
@@ -568,10 +644,13 @@ mod image {
                 images: Default::default(),
                 text_file: Default::default(),
                 text: Default::default(),
+                text_color: Default::default(),
                 fit: Default::default(),
                 timer: Default::default(),
                 timer_duration: Default::default(),
                 tile: Default::default(),
+                tiles_x: Default::default(),
+                tiles_y: Default::default(),
                 tiles: Default::default(),
                 focus: FocusFlag::new().with_name(name),
             }
@@ -640,6 +719,9 @@ mod image {
                 }
             }
 
+            state.tiles_x = a;
+            state.tiles_y = b;
+
             for y in 0..b {
                 for x in 0..a {
                     let idx = y * a + x;
@@ -647,10 +729,10 @@ mod image {
                         let img_handle = &state.images[idx];
 
                         let a = (
-                            px_area.0 + x as i32 * width as i32,
-                            px_area.1 + y as i32 * height as i32,
-                            width,
-                            height,
+                            px_area.0 + x as i32 * width as i32 + 2,
+                            px_area.1 + y as i32 * height as i32 + 2,
+                            width - 4,
+                            height - 4,
                         );
 
                         img_buf.render_px(
@@ -693,6 +775,8 @@ mod image {
             && state.is_focused()
         {
             use ImageFit::*;
+            use MediaKeyCode::*;
+
             match event {
                 ct_event!(key press '0') => event_flow!(state.set_image_fit(Fill)?),
                 ct_event!(key press '1') => event_flow!(state.set_image_fit(HorizontalStart)?),
@@ -708,37 +792,61 @@ mod image {
                 ct_event!(keycode press Delete) => event_flow!(state.del_img()?),
                 ct_event!(keycode press CONTROL-Delete) => event_flow!(state.clear_img(ctx)?),
 
-                ct_event!(keycode press Up)
-                | ct_event!(keycode press Right)
-                | ct_event!(key press '+') => event_flow!(state.next_img()?),
-
-                ct_event!(keycode press Down)
-                | ct_event!(keycode press Left)
-                | ct_event!(key press '-') => event_flow!(state.prev_img()?),
-
-                ct_event!(scroll down) => event_flow!(state.next_img()?),
-                ct_event!(scroll up) => event_flow!(state.prev_img()?),
-                ct_event!(keycode press Media(media)) => match media {
-                    MediaKeyCode::Play => event_flow!(state.play(ctx)?),
-                    MediaKeyCode::Pause => event_flow!(state.pause(ctx)?),
-                    MediaKeyCode::PlayPause => event_flow!(state.play_pause(ctx)?),
-                    MediaKeyCode::Stop => event_flow!(state.pause(ctx)?),
-                    MediaKeyCode::LowerVolume => event_flow!(state.decr_duration(ctx)?),
-                    MediaKeyCode::RaiseVolume => event_flow!(state.incr_duration(ctx)?),
-                    _ => {}
-                },
-                ct_event!(keycode press F(4)) | ct_event!(key press ALT-'-') => {
-                    event_flow!(state.decr_duration(ctx)?)
+                ct_event!(keycode press Enter) | ct_event!(key press ' ') if !state.tile => {
+                    event_flow!(state.next_img()?)
                 }
-                ct_event!(keycode press F(5)) | ct_event!(key press '*') => {
+                ct_event!(keycode press Right)
+                | ct_event!(key press '+')
+                | ct_event!(scroll down) => {
+                    event_flow!(state.next_img()?)
+                }
+                ct_event!(keycode press Backspace) if !state.tile => {
+                    event_flow!(state.prev_img()?)
+                }
+                ct_event!(keycode press Left) | ct_event!(key press '-') | ct_event!(scroll up) => {
+                    event_flow!(state.prev_img()?)
+                }
+
+                ct_event!(key press '#') => {
+                    event_flow!({ state.rotate_color()? });
+                }
+                ct_event!(key press ALT-'#') => {
+                    event_flow!({ state.rotate_color_rev()? });
+                }
+
+                ct_event!(keycode press F(3)) | ct_event!(key press '/') => {
+                    event_flow!({ state.flip_tile()? });
+                }
+                ct_event!(keycode press Enter) if state.tile => {
+                    event_flow!({ state.flip_tile()? });
+                }
+                ct_event!(keycode press Up) if state.tile => {
+                    event_flow!(state.prev_img_row()?)
+                }
+                ct_event!(keycode press Down) if state.tile => {
+                    event_flow!(state.next_img_row()?)
+                }
+
+                ct_event!(keycode press Media(Play)) => event_flow!(state.play(ctx)?),
+                ct_event!(keycode press Media(Pause)) | ct_event!(keycode press Media(Stop)) => {
+                    event_flow!(state.pause(ctx)?)
+                }
+                ct_event!(keycode press F(2))
+                | ct_event!(key press '*')
+                | ct_event!(keycode press Media(PlayPause)) => {
                     event_flow!(state.play_pause(ctx)?)
                 }
-                ct_event!(keycode press F(6)) | ct_event!(key press ALT-'+') => {
+                ct_event!(keycode press Down)
+                | ct_event!(key press ALT-'-')
+                | ct_event!(keycode press Media(LowerVolume)) => {
+                    event_flow!(state.decr_duration(ctx)?)
+                }
+                ct_event!(keycode press Up)
+                | ct_event!(key press ALT-'+')
+                | ct_event!(keycode press Media(RaiseVolume)) => {
                     event_flow!(state.incr_duration(ctx)?)
                 }
-                ct_event!(keycode press F(9)) | ct_event!(key press '/') => {
-                    event_flow!({ state.flip_tile() });
-                }
+
                 ct_event!(mouse down Left for x,y) => {
                     event_flow!(if let Some(idx) = item_at(&state.tiles, *x, *y) {
                         state.idx = Some(idx);
@@ -778,14 +886,88 @@ mod image {
             }
         }
 
-        pub fn flip_tile(&mut self) -> Control<ImEvent> {
+        pub fn text_color(&self) -> Color {
+            if let Some(idx) = self.idx {
+                self.text_color[idx]
+            } else {
+                Color::Black
+            }
+        }
+
+        pub fn rotate_color(&mut self) -> Result<Control<ImEvent>, Error> {
+            if let Some(idx) = self.idx {
+                let color = self.text_color[idx];
+                let new_color = match color {
+                    Color::Black => Color::Red,
+                    Color::Red => Color::Green,
+                    Color::Green => Color::Yellow,
+                    Color::Yellow => Color::Blue,
+                    Color::Blue => Color::Magenta,
+                    Color::Magenta => Color::Cyan,
+                    Color::Cyan => Color::Gray,
+                    Color::Gray => Color::DarkGray,
+                    Color::DarkGray => Color::LightRed,
+                    Color::LightRed => Color::LightGreen,
+                    Color::LightGreen => Color::LightYellow,
+                    Color::LightYellow => Color::LightBlue,
+                    Color::LightBlue => Color::LightMagenta,
+                    Color::LightMagenta => Color::LightCyan,
+                    Color::LightCyan => Color::White,
+                    Color::White => Color::Black,
+                    _ => Color::Black,
+                };
+                self.text_color[idx] = new_color;
+                Ok(Control::Changed)
+            } else {
+                Ok(Control::Continue)
+            }
+        }
+
+        pub fn rotate_color_rev(&mut self) -> Result<Control<ImEvent>, Error> {
+            if let Some(idx) = self.idx {
+                let color = self.text_color[idx];
+                let new_color = match color {
+                    Color::Black => Color::White,
+                    Color::Red => Color::Black,
+                    Color::Green => Color::Red,
+                    Color::Yellow => Color::Green,
+                    Color::Blue => Color::Yellow,
+                    Color::Magenta => Color::Blue,
+                    Color::Cyan => Color::Magenta,
+                    Color::Gray => Color::Cyan,
+                    Color::DarkGray => Color::Gray,
+                    Color::LightRed => Color::DarkGray,
+                    Color::LightGreen => Color::LightRed,
+                    Color::LightYellow => Color::LightGreen,
+                    Color::LightBlue => Color::LightYellow,
+                    Color::LightMagenta => Color::LightBlue,
+                    Color::LightCyan => Color::LightMagenta,
+                    Color::White => Color::LightCyan,
+                    _ => Color::White,
+                };
+                self.text_color[idx] = new_color;
+                Ok(Control::Changed)
+            } else {
+                Ok(Control::Continue)
+            }
+        }
+
+        pub fn flip_tile(&mut self) -> Result<Control<ImEvent>, Error> {
             self.tile = !self.tile;
-            Control::Changed
+            Ok(Control::Changed)
         }
 
         pub fn set_text(&mut self, txt: String) {
             if let Some(idx) = self.idx {
                 self.text[idx] = txt;
+            } else {
+                // noop
+            }
+        }
+
+        pub fn set_text_color(&mut self, color: Color) {
+            if let Some(idx) = self.idx {
+                self.text_color[idx] = color;
             } else {
                 // noop
             }
@@ -818,22 +1000,27 @@ mod image {
                 None => {
                     self.images.push(h_img);
                     self.text.push(txt.clone());
+                    self.text_color.push(Color::Black);
                     self.text_file.push(txt_path.clone());
                     self.fit.push(ImageFit::FitCenter);
                     self.idx = Some(0);
                 }
                 Some(idx) if idx + 1 < self.images.len() => {
+                    let color = self.text_color[idx];
                     let fit = self.fit[idx];
                     self.images.insert(idx + 1, h_img);
                     self.text.insert(idx + 1, txt.clone());
+                    self.text_color.insert(idx + 1, color);
                     self.text_file.insert(idx + 1, txt_path.clone());
                     self.fit.insert(idx + 1, fit);
                     self.idx = Some(idx + 1);
                 }
                 Some(idx) => {
+                    let color = self.text_color[idx];
                     let fit = self.fit[idx];
                     self.images.push(h_img);
                     self.text.push(txt.clone());
+                    self.text_color.push(color);
                     self.text_file.push(txt_path.clone());
                     self.fit.push(fit);
                     self.idx = Some(self.images.len() - 1);
@@ -846,6 +1033,7 @@ mod image {
         pub fn clear_img(&mut self, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
             self.images.clear();
             self.text.clear();
+            self.text_color.clear();
             self.text_file.clear();
             self.fit.clear();
             self.idx = None;
@@ -859,9 +1047,10 @@ mod image {
             if let Some(idx) = self.idx {
                 self.fit.remove(idx);
                 self.text.remove(idx);
+                self.text_color.remove(idx);
                 self.text_file.remove(idx);
                 self.images.remove(idx);
-                if self.images.len() == 0 {
+                if self.images.is_empty() {
                     self.idx = None;
                 } else if idx >= self.images.len() {
                     self.idx = Some(self.images.len() - 1);
@@ -916,11 +1105,80 @@ mod image {
             }
         }
 
+        pub fn prev_img_row(&mut self) -> Result<Control<ImEvent>, Error> {
+            if !self.tile || self.tiles_y == 0 {
+                return Ok(Control::Continue);
+            }
+            match &mut self.idx {
+                None => Ok(Control::Continue),
+                Some(idx) => {
+                    let mut row = *idx / self.tiles_x;
+                    let mut col = *idx % self.tiles_x;
+
+                    if row > 0 {
+                        row -= 1;
+                    } else if row == 0 {
+                        if col > 0 {
+                            row = self.tiles_y - 1;
+                            col -= 1;
+                        } else {
+                            row = self.tiles_y - 1;
+                            col = self.tiles_x - 1;
+                        }
+                        if row * self.tiles_x + col >= self.images.len() {
+                            row -= 1;
+                        }
+                    }
+
+                    *idx = row * self.tiles_x + col;
+
+                    Ok(Control::Changed)
+                }
+            }
+        }
+
+        pub fn next_img_row(&mut self) -> Result<Control<ImEvent>, Error> {
+            if !self.tile || self.tiles_y == 0 {
+                return Ok(Control::Continue);
+            }
+            match &mut self.idx {
+                None => Ok(Control::Continue),
+                Some(idx) => {
+                    let mut row = *idx / self.tiles_x;
+                    let mut col = *idx % self.tiles_x;
+
+                    if row + 2 < self.tiles_y {
+                        row += 1;
+                    } else if row + 1 < self.tiles_y {
+                        if (row + 1) * self.tiles_x + col >= self.images.len() {
+                            row = 0;
+                            col += 1;
+                            if col >= self.tiles_x {
+                                col = 0;
+                            }
+                        } else {
+                            row += 1;
+                        }
+                    } else {
+                        row = 0;
+                        col += 1;
+                        if col >= self.tiles_x {
+                            col = 0;
+                        }
+                    }
+
+                    *idx = row * self.tiles_x + col;
+
+                    Ok(Control::Changed)
+                }
+            }
+        }
+
         pub fn incr_duration(&mut self, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
             if self.timer_duration.as_millis() > 1000 {
-                self.timer_duration = self.timer_duration + Duration::from_millis(500);
+                self.timer_duration += Duration::from_millis(500);
             } else {
-                self.timer_duration = self.timer_duration + Duration::from_millis(100);
+                self.timer_duration += Duration::from_millis(100);
             }
 
             if self.timer.is_some() {
@@ -935,9 +1193,9 @@ mod image {
 
         pub fn decr_duration(&mut self, ctx: &mut GlobalState) -> Result<Control<ImEvent>, Error> {
             if self.timer_duration.as_millis() > 1000 {
-                self.timer_duration = self.timer_duration - Duration::from_millis(500);
+                self.timer_duration -= Duration::from_millis(500);
             } else if self.timer_duration.as_millis() > 100 {
-                self.timer_duration = self.timer_duration - Duration::from_millis(100);
+                self.timer_duration -= Duration::from_millis(100);
             } else {
                 // noop
             }
